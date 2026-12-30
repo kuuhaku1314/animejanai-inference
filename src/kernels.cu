@@ -334,6 +334,66 @@ __global__ void __launch_bounds__(256) k_post_fused(const __half *src, int w, in
     }
 }
 
+// On the native RIFE path the resampler is always bilinear, 2:1, left-sited.
+// Tile the 4x4 tap footprints, mirror using the full image, and crop on write.
+// All 4 coefficients are read from the original host-generated plan, even zero taps.
+template <typename T>
+__global__ void post_window(const __half *src, int w, int h, aji_csp csp, float qdiv, float qmax, uint8_t *y_plane,
+                            ptrdiff_t y_stride, uint8_t *uv, ptrdiff_t uv_stride, pass px, pass py, int left, int top,
+                            int width, int height)
+{
+    constexpr int tx = 32, ty = 8, span = 2 * tx + 2, rows = 2 * ty + 2, stride = span + 1;
+    __shared__ float horizontal[2][rows][tx];
+    __shared__ float tile[2][rows][stride];
+    int baseX = 2 * tx * blockIdx.x, baseY = 2 * ty * blockIdx.y;
+    int sampleX = px.start[baseX / 2], sampleY = py.start[baseY / 2];
+    size_t plane = size_t(w) * h;
+#pragma unroll
+    for (int i = threadIdx.x; i < rows * span; i += 256) {
+        int rx = i % span, ry = i / span, xx = sampleX + rx, yy = sampleY + ry;
+        int x = mirr(xx, w), y = mirr(yy, h);
+        size_t index = size_t(y) * w + x;
+        float red = __half2float(src[index]);
+        float green = __half2float(src[plane + index]);
+        float blue = __half2float(src[plane * 2 + index]);
+        float l = csp.kr * red + (1.f - csp.kr - csp.kb) * green + csp.kb * blue;
+        if (unsigned(xx - baseX) < 2 * tx && unsigned(yy - baseY) < 2 * ty && unsigned(xx - left) < unsigned(width) &&
+            unsigned(yy - top) < unsigned(height))
+            reinterpret_cast<T *>(y_plane + size_t(yy - top) * y_stride)[xx - left] =
+                T(quant(l * csp.yscale + csp.yoff, qdiv, qmax));
+        tile[0][ry][rx] = (blue - l) / (2.f * (1.f - csp.kb));
+        tile[1][ry][rx] = (red - l) / (2.f * (1.f - csp.kr));
+    }
+    __syncthreads();
+    const int col = threadIdx.x % tx;
+    const float *wx = px.wt + 4 * (baseX / 2 + col);
+#pragma unroll
+    for (int y = threadIdx.x / tx; y < rows; y += ty) {
+        float u = 0.f, v = 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            u += wx[j] * tile[0][y][2 * col + j];
+            v += wx[j] * tile[1][y][2 * col + j];
+        }
+        horizontal[0][y][col] = u;
+        horizontal[1][y][col] = v;
+    }
+    __syncthreads();
+    const int row = threadIdx.x / tx, x = baseX / 2 + col, y = baseY / 2 + row;
+    int dx = x - left / 2, dy = y - top / 2;
+    if (unsigned(dx) >= unsigned(width / 2) || unsigned(dy) >= unsigned(height / 2)) return;
+    const float *wy = py.wt + 4 * y;
+    float u = 0.f, v = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        u += wy[j] * horizontal[0][2 * row + j][col];
+        v += wy[j] * horizontal[1][2 * row + j][col];
+    }
+    T *dest = reinterpret_cast<T *>(uv + size_t(dy) * uv_stride);
+    dest[2 * dx] = T(quant(u * csp.cscale + csp.coff, qdiv, qmax));
+    dest[2 * dx + 1] = T(quant(v * csp.cscale + csp.coff, qdiv, qmax));
+}
+
 /* -------- 4:4:4 16-bit planar: pure matrix, no resampling -------- */
 
 __global__ void k_post444(const __half *src, int w, int h, aji_csp csp,
@@ -672,6 +732,21 @@ extern "C" int aji_run_pre(aji_plan *p,
         k_pre_fused<uint16_t><<<GRID(p->w, p->h, 1), shared_bytes, s>>>(
             (const uint8_t *)y_plane, y_stride, (const uint8_t *)uv_plane, uv_stride,
             p->ph, p->pv, *csp, (__half *)dst_f16);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int run_rife_window(aji_plan *p, const void *pixels, const aji_csp *csp, const aji_frame *out, int left,
+                               int top, void *stream)
+{
+    const int w = p->w, h = p->h;
+    if (p->ph.taps != 4 || p->pv.taps != 4 || w % 64 || h % 16 || left % 2 || top % 2)
+        return int(cudaErrorInvalidValue);
+    const dim3 grid(w / 64, h / 16);
+    const bool ten = p->format == AJI_FMT_P010;
+    const auto k = ten ? post_window<uint16_t> : post_window<uint8_t>;
+    k<<<grid, 256, 0, (cudaStream_t)stream>>>(
+        (const __half *)pixels, w, h, *csp, ten ? 64.f : 1.f, ten ? 1023.f : 255.f, (uint8_t *)out->plane[0],
+        out->stride[0], (uint8_t *)out->plane[1], out->stride[1], p->ph, p->pv, left, top, out->width, out->height);
     return (int)cudaGetLastError();
 }
 

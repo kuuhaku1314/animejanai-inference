@@ -10,9 +10,13 @@ namespace ajinative {
 
 struct RifeFrame {
     const void *in11 = nullptr;  // NCHW fp16, frames at planes 0-2 and 3-5
+    const void *second = nullptr;
     int W = 0, H = 0;            // full (padded) size
     const void *feat[2] = {};    // per-frame features NHWC [H][W][fstride], or null
     int F = 0, fstride = 0;
+    bool direct = false;
+    bool packed = false;
+    void *flow_cache = nullptr;
 };
 
 struct RifeBlockOut {
@@ -32,6 +36,8 @@ struct RifeGather {
     int dstride = 0, cin = 0;
 };
 
+cudaError_t pack_color(const void *src, void *feat, size_t count, cudaStream_t stream);
+cudaError_t rife_project28(const RifeFrame &, const RifeGather &, const void *, const void *, void *, cudaStream_t);
 bool rife_gather_supported(const RifeFrame &f, const RifeGather &g);
 cudaError_t rife_gather(const RifeFrame &f, const RifeGather &g, cudaStream_t s);
 // Ensemble: o = merge(o, r) at block resolution: flow (o + swapped r) / 2, mask (o - r) / 2.

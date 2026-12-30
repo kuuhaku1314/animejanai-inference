@@ -270,6 +270,9 @@ struct aji_ctx {
         // aji_infer_rife_ids: the caller's ids of the frames in_tensor's planes (and the native
         // features) hold, for the format and range they were converted with; -1: none
         int64_t id_a = -1, id_b = -1;
+        bool reverse = false;
+        bool window = false;
+        unsigned fast = 0;
         int id_fmt = 0, id_range = -1;
     } rife;
 
@@ -856,6 +859,8 @@ int ensure_engine(aji_ctx *c, const std::string &name,
 }
 #endif  // AJI_NO_TRT
 
+extern "C" int run_rife_window(aji_plan *, const void *, const aji_csp *, const aji_frame *, int, int, void *);
+
 void rife_teardown(aji_ctx *c)
 {
     auto &R = c->rife;
@@ -915,6 +920,20 @@ bool setup_rife(aji_ctx *c, const AjiChainConf *chain, int w, int h,
             (fs::u8path(c->rife_model_dir) / fs::u8path(model + ".onnx")).u8string();
         std::vector<char> bytes;
         ajinative::OnnxGraph g;
+        // Use the CUDA context's actual device. The common layout and MMA
+        // projection require SM80+. Only SM120 can run the optional TMA steps.
+        int major = 0, minor = 0;
+        const bool known = chain->rife_model == 425 && !chain->rife_ensemble &&
+            cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, c->cu_dev) == CUDA_SUCCESS &&
+            cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, c->cu_dev) == CUDA_SUCCESS;
+        const bool tma = known && major == 12 && minor == 0;
+        const bool eligible = tma || (known && major == 8 && (minor == 0 || minor == 6 || minor == 9));
+        const char *flags = std::getenv("FRELIO_RIFE_NATIVE");
+        const char *kernel = std::getenv("FRELIO_RIFE_KERNEL");
+        const bool automatic = eligible && !flags && !kernel;
+        const unsigned fast = !eligible ? 0u : flags ? (unsigned(std::atoi(flags)) & 3u) : automatic ? 3u : 0u;
+        const unsigned active = tma ? 3422u : 350u;
+        const unsigned tuning = !eligible ? 0u : kernel ? (unsigned(std::atoi(kernel)) & active) : automatic ? active : 0u;
         if (!ajinative::device_supported(c->cuda_dev, &why)) {
         } else if (!read_file_bytes(path, &bytes)) {
             why = "cannot read the model";
@@ -923,7 +942,7 @@ bool setup_rife(aji_ctx *c, const AjiChainConf *chain, int w, int h,
             if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess) {
                 ajinative::guarded(&why, [&] {
                     R.native = std::shared_ptr<ajinative::Rife>(
-                        ajinative::Rife::create(g, R.pw, R.ph, s, &why).release());
+                        ajinative::Rife::create(g, R.pw, R.ph, s, &why, size_t(-1), tuning).release());
                     return R.native != nullptr;
                 });
                 cudaStreamDestroy(s);
@@ -931,7 +950,13 @@ bool setup_rife(aji_ctx *c, const AjiChainConf *chain, int w, int h,
                 why = "cannot create a CUDA stream";
             }
         }
-        detail = R.native ? aji_native_detail(R.native->describe())
+        if (R.native) {
+            R.fast = fast;
+            R.window = (tuning & 16u) && !(R.pw % 64 || R.ph % 16 || R.w % 2 || R.h % 2);
+        }
+        detail = R.native ? aji_native_detail(R.native->describe() +
+                                              (R.fast ? ", native layout " + std::to_string(R.fast) : std::string{}) +
+                                              (R.window ? ", window420" : ""))
                           : fallback_detail(c, why);
     }
     if (!R.native) {
@@ -950,19 +975,21 @@ bool setup_rife(aji_ctx *c, const AjiChainConf *chain, int w, int h,
     }
 
     const size_t plane = (size_t)R.pw * R.ph;
-    if (cudaMalloc(&R.in_tensor, plane * 11 * 2) != cudaSuccess ||
-        cudaMalloc(&R.out_tensor, plane * 3 * 2) != cudaSuccess ||
-        cudaMalloc(&R.scd, sizeof(float)) != cudaSuccess) {
+    if (cudaMalloc(&R.in_tensor, plane * ((R.fast & 1u) ? 6 : 11) * 2) != cudaSuccess ||
+        cudaMalloc(&R.out_tensor, plane * 3 * 2) != cudaSuccess || cudaMalloc(&R.scd, sizeof(float)) != cudaSuccess) {
         c->set_error("rife buffer allocation failed");
         return false;
     }
     // constant channels 7..10 (mesh + multipliers); one-time fill, default
     // stream + device sync so non-blocking infer streams see it
     char *t = (char *)R.in_tensor;
-    aji_rife_fill_consts(t + plane * 7 * 2, t + plane * 8 * 2,
-                         t + plane * 9 * 2, t + plane * 10 * 2,
-                         R.pw, R.ph, nullptr);
-    cudaDeviceSynchronize();
+    // Only TensorRT consumes time, mesh and multipliers from these planes.
+    // The native backend reads its own timestep scalar and constructs the grid.
+    if (!(R.fast & 1u)) {
+        aji_rife_fill_consts(t + plane * 7 * 2, t + plane * 8 * 2, t + plane * 9 * 2, t + plane * 10 * 2, R.pw, R.ph,
+                             nullptr);
+        cudaDeviceSynchronize();
+    }
 
     char buf[200];
     const double factor = (double)R.num / R.den;
@@ -3709,7 +3736,9 @@ static int rife_infer(aji_ctx *c, const aji_frame *a, int64_t a_id, const aji_fr
     // no resampling at all. Matrix hardcoded BT.709 like the reference.
     const aji_csp csp = aji_make_csp(fmt, AJI_MATRIX_BT709, a->range);
     char *tin = (char *)R.in_tensor;
-    if (shift) {
+    if (R.fast & 2u) {
+        if (!same) R.reverse = shift ? !R.reverse : false;
+    } else if (shift) {
         // b's planes (3-5) and features become a's, before b's own overwrite them
         if (cudaMemcpyAsync(tin, tin + plane * 2 * 3, plane * 2 * 3, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
             (R.native && R.native->move_frame(stream) != cudaSuccess)) {
@@ -3721,15 +3750,11 @@ static int rife_infer(aji_ctx *c, const aji_frame *a, int64_t a_id, const aji_fr
         if (!fresh[i])
             continue;
         if (f444) {
-            err = aji_run_pre444(R.pw, R.ph,
-                                 pad[i], prow,
-                                 (char *)pad[i] + py, prow,
-                                 (char *)pad[i] + 2 * py, prow,
-                                 &csp, tin + plane * 2 * (i * 3), stream);
+            err = aji_run_pre444(R.pw, R.ph, pad[i], prow, (char *)pad[i] + py, prow, (char *)pad[i] + 2 * py, prow,
+                                 &csp, tin + plane * 2 * ((i ^ int(R.reverse)) * 3), stream);
         } else {
-            err = aji_run_pre(R.pre, pad[i], prow, (char *)pad[i] + py,
-                              prow, &csp, tin + plane * 2 * (i * 3),
-                              stream);
+            err = aji_run_pre(R.pre, pad[i], prow, (char *)pad[i] + py, prow, &csp,
+                              tin + plane * 2 * ((i ^ int(R.reverse)) * 3), stream);
         }
         if (err) {
             c->set_error("rife pre kernel failed: %s",
@@ -3738,14 +3763,15 @@ static int rife_infer(aji_ctx *c, const aji_frame *a, int64_t a_id, const aji_fr
         }
     }
     // channel 6: the timestep plane
-    err = aji_fill_f16(tin + plane * 2 * 6, plane, (float)t, stream);
+    err = (R.fast & 1u) ? 0 : aji_fill_f16(tin + plane * 2 * 6, plane, (float)t, stream);
     if (err) {
         c->set_error("timestep fill failed");
         return AJI_ERR_CUDA;
     }
 
     if (R.native) {
-        const cudaError_t ne = R.native->run(R.in_tensor, (float)t, R.out_tensor, stream, fresh[0], fresh[1]);
+        const cudaError_t ne =
+            R.native->run(R.in_tensor, (float)t, R.out_tensor, stream, fresh[0], fresh[1], R.reverse);
         if (ne != cudaSuccess) {
             c->set_error("native rife failed: %s", cudaGetErrorString(ne));
             return AJI_ERR_CUDA;
@@ -3757,7 +3783,11 @@ static int rife_infer(aji_ctx *c, const aji_frame *a, int64_t a_id, const aji_fr
     }
 
     // RGB -> padded YUV, then crop the window out
-    if (f444) {
+    const bool to_window = R.window && !f444 && out->stride[0] >= ptrdiff_t(R.w * bpp) &&
+                           out->stride[1] >= ptrdiff_t(R.w * bpp) && out->plane[0] && out->plane[1];
+    if (to_window) {
+        err = run_rife_window(R.post, R.out_tensor, &csp, out, R.pad_l, R.pad_t, stream);
+    } else if (f444) {
         err = aji_run_post444(fmt, R.pw, R.ph, R.out_tensor, &csp,
                               R.pad_o, prow,
                               (char *)R.pad_o + py, prow,
@@ -3772,7 +3802,9 @@ static int rife_infer(aji_ctx *c, const aji_frame *a, int64_t a_id, const aji_fr
         return AJI_ERR_CUDA;
     }
     bool ok;
-    if (f444) {
+    if (to_window)
+        ok = true;
+    else if (f444) {
         ok = true;
         for (int pl = 0; pl < 3 && ok; pl++)
             ok = copy_plane(out->plane[pl], out->stride[pl],

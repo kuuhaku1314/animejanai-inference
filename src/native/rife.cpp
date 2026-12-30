@@ -11,6 +11,7 @@
 
 #include "native/gconv.h"
 #include "native/gconv_workspace.h"
+#include "native/span_bulk.h"
 #include "native/onnx_graph.h"
 #include "native/pack.h"
 #include "native/onnx_read.h"
@@ -18,18 +19,21 @@
 #include "native/rife_plan.h"
 
 namespace ajinative {
+cudaError_t motion_bulk(const SpanMaps &, const void *, const void *, int, int, int, float, bool, cudaStream_t);
 
 namespace {
 
 using namespace onnxread;
 
 struct Step {
-    enum Kind { GCONV, ROW_PHASES, GATHER, MERGE, FINAL } kind;
+    enum Kind { GCONV, ROW_PHASES, GATHER, MERGE, FINAL, PROJECT, PACK } kind;
     RifeBlockOut mo;
     const void *mr = nullptr;
     GWeights *w = nullptr;
     GConvArgs a;
     int variant = 0;
+    SpanMaps maps{};
+    bool bulk = false;
     RowPhasePlan phase_plan;
     const GWeights *phase_weights[4] = {};
     RifeGather g;
@@ -51,9 +55,10 @@ struct Rife::Impl {
     // the steps in parts: frame 0's encoder, frame 1's, then the blocks ([begin, end) each; no encoder:
     // empty parts); each replayed as a graph of its own for (graph_in, graph_out)
     size_t part[4] = {0, 0, 0, 0};
-    cudaGraphExec_t graph[3] = {};
-    const void *graph_in[3] = {};
-    void *graph_out[3] = {};
+    bool reverse = false;
+    cudaGraphExec_t graph[4] = {};
+    const void *graph_in[4] = {};
+    void *graph_out[4] = {};
     bool graph_ok = true;
     size_t fbytes = 0;                    // a frame's features
 
@@ -92,14 +97,24 @@ struct Rife::Impl {
     }
 };
 
-std::unique_ptr<Rife> Rife::create(const OnnxGraph &g, int W, int H, cudaStream_t s, std::string *why, size_t phase_workspace_limit)
+std::unique_ptr<Rife> Rife::create(const OnnxGraph &g, int W, int H, cudaStream_t s, std::string *why, size_t phase_workspace_limit, unsigned tuning)
 {
     RifePlan plan;
     if (!rife_plan(g, W, H, &plan, why)) return nullptr;
     const bool ens = plan.ens;
     const std::vector<Conv> &enc = plan.enc;
     const int F = plan.F;
-
+    const auto &stages = plan.blocks;
+    // Limit the specializations to the standard 4.25 head. Coarse tensors
+    // and all models with distinct layouts keep the existing operators.
+    const bool standard = !ens && F == 4 && stages.size() == 5 && stages[0].s == 8 && stages[1].s == 8 &&
+                          stages[2].s == 4 && stages[3].s == 2 && stages[4].s == 1 && stages[3].K == 13 &&
+                          stages[4].K == 13 && stages[4].c0a.cin == 28 && stages[4].c0a.cout == 16 &&
+                          stages[4].c0b.cout == 32 && stages[4].feeds && W >= 1280 && H >= 704;
+    // Only the 8-row schedule and 32/64-channel TMA survived validation.
+    const bool projection = standard && (tuning & 2u);
+    const bool trim = standard && (tuning & 4u);
+    const bool direct = standard && (tuning & 8u);
     std::unique_ptr<Rife> r(new Rife);
     r->d.reset(new Impl);
     Impl &d = *r->d;
@@ -107,6 +122,7 @@ std::unique_ptr<Rife> Rife::create(const OnnxGraph &g, int W, int H, cudaStream_
     d.H = H;
     d.F = F;
     d.FP = F ? pad8(F) : 0;
+    d.frame.packed = standard && d.FP == 8 && (tuning & 64u);
     d.dt = (float *)d.alloc(2);
     if (!d.dt) return refuse(why, "out of GPU memory"), nullptr;
     const size_t plane = (size_t)W * H;
@@ -116,7 +132,7 @@ std::unique_ptr<Rife> Rife::create(const OnnxGraph &g, int W, int H, cudaStream_
     size_t needX = 0, needT1 = 0, needA = 0;
     for (const RifeBlockPlan &bp : plan.blocks) {
         const size_t px = (size_t)(W / bp.s) * (H / bp.s);
-        needX = std::max(needX, px * pad16(bp.c0a.cin));
+        if (!(projection && bp.s == 1)) needX = std::max(needX, px * pad16(bp.c0a.cin));
         needT1 = std::max(needT1, px / 4 * pad16(bp.c0a.cout));
         needA = std::max(needA, px / 16 * pad16(bp.c0b.cout));
     }
@@ -126,6 +142,9 @@ std::unique_ptr<Rife> Rife::create(const OnnxGraph &g, int W, int H, cudaStream_
     // The optional feature heads finish writing separate feat[0/1] before the first gather.
     // Repeated/shifted frame IDs keep those and the input planes (move_frame copies features).
     // Scene cuts skip the blocks; neither entry point needs X/A/B from a previous pair.
+    if (projection && F) {
+        for (const auto &c : enc) needX = std::max(needX, plane / 2 * pad16(c.cout));
+    }
     const auto workspace = ping_pong_layout(needX, needA);
     void *sX = d.alloc(workspace.size), *sT1 = d.alloc(needT1);
     if (!sX || !sT1) return refuse(why, "out of GPU memory"), nullptr;
@@ -215,6 +234,12 @@ std::unique_ptr<Rife> Rife::create(const OnnxGraph &g, int W, int H, cudaStream_
                 a.sy = py;
                 d.steps.push_back(st);
             }
+            if (d.frame.packed) {
+                Step st{Step::PACK};
+                st.a.dst = feat[k];
+                st.a.sy = k;
+                d.steps.push_back(st);
+            }
         }
     }
     d.part[2] = d.steps.size();
@@ -239,8 +264,9 @@ std::unique_ptr<Rife> Rife::create(const OnnxGraph &g, int W, int H, cudaStream_
         d.scales.push_back(s);
 
         // buffers
-        const int bw = W / s, bh = H / s, cinp = pad16(c0a.cin), KP = K <= 8 ? 8 : 16;
-        if ((size_t)bw * bh * cinp > needX || (size_t)bw * bh / 4 * pad16(c0a.cout) > needT1 || (size_t)bw * bh / 16 * pad16(c) > needA)
+        const int bw = W / s, bh = H / s, cinp = pad16(c0a.cin), KP = (K <= 8 || (trim && b + 1 == nb)) ? 8 : 16;
+        if ((!(projection && s == 1) && (size_t)bw * bh * cinp > needX) ||
+            (size_t)bw * bh / 4 * pad16(c0a.cout) > needT1 || (size_t)bw * bh / 16 * pad16(c) > needA)
             return refuse(why, "scratch sizing"), nullptr;
         void *X = sX, *T1 = sT1, *A = sA, *B = sB;
         void *O = d.alloc((size_t)bw * bh * KP);
@@ -330,7 +356,23 @@ std::unique_ptr<Rife> Rife::create(const OnnxGraph &g, int W, int H, cudaStream_
             if (pass == 0) {
                 std::vector<uint16_t> w;
                 std::vector<float> bias;
-                phase_weights(last, 4, sy, KP, &w, &bias);
+                if (trim && b + 1 == nb) {
+                    // Only flow and mask (channels 0..4) survive this block.
+                    // Extract the relevant fragments without changing the tap
+                    // sequence, input channels or FP16 accumulation mode.
+                    std::vector<uint16_t> full;
+                    std::vector<float> fb;
+                    phase_weights(last, 4, sy, 16, &full, &fb);
+                    const int groups = 9 * c;
+                    w.resize(size_t(groups) * 32);
+                    bias.resize(32);
+                    for (int sx = 0; sx < 4; ++sx) {
+                        std::copy_n(fb.data() + sx * 16, 8, bias.data() + sx * 8);
+                        for (int i = 0; i < groups; ++i)
+                            std::copy_n(full.data() + i * 64 + sx * 16, 8, w.data() + i * 32 + sx * 8);
+                    }
+                } else
+                    phase_weights(last, 4, sy, KP, &w, &bias);
                 wlast[sy] = d.upload(w, bias, c, pad16(c), 4 * KP, 4 * KP);
                 if (!wlast[sy]) return refuse(why, "weight upload failed"), nullptr;
             }
@@ -400,6 +442,47 @@ std::unique_ptr<Rife> Rife::create(const OnnxGraph &g, int W, int H, cudaStream_
         d.steps.erase(d.steps.begin() + i + 1, d.steps.begin() + i + 4);
         ++batched;
     }
+    if (projection) {
+        int fused = 0;
+        for (size_t i = d.part[2]; i + 1 < d.steps.size(); ++i) {
+            auto &st = d.steps[i];
+            const auto &conv = d.steps[i + 1];
+            if (st.kind == Step::GATHER && st.g.nprev == 4 && st.g.s == 1 && conv.kind == Step::GCONV && !conv.a.nchw &&
+                conv.a.stride == 2 && conv.a.dst_stride == 16 && conv.a.act == GAct::LRelu && conv.a.slope == 0.2f &&
+                conv.w->coutp == 16 && !gworkspace(*conv.w, conv.a)) {
+                ++fused;
+                st.kind = Step::PROJECT;
+                st.w = conv.w;
+                st.a = conv.a;
+                d.steps.erase(d.steps.begin() + i + 1);
+            }
+        }
+        if (fused != 1) return refuse(why, "unsupported fused projection"), nullptr;
+    }
+    if (projection && (tuning & 256u) && workspace.size >= 2 * needA + 4 * plane)
+        d.frame.flow_cache = (uint16_t *)sX + 2 * needA;
+    d.frame.direct = direct;
+    int bulkCount = 0;
+    if ((tuning & 3072) && standard && span_bulk_available()) {
+        for (auto &st : d.steps) {
+            if (st.kind != Step::GCONV) continue;
+            const auto &a = st.a;
+            const auto &w = *st.w;
+            const int c = w.cin;
+            if (!((c == 32 && (tuning & 1024u)) || (c == 64 && (tuning & 2048u)))) continue;
+            if (!a.src || !a.dst || a.dst == a.src || c != w.cin_pad || c != w.cout || c != w.coutp ||
+                c != a.src_stride || c != a.dst_stride || a.act != GAct::LRelu || a.R || a.nb != 1 || a.nchw || a.up2 ||
+                a.acc32 || a.out_f32 || a.sums || a.stride != 1 || a.r2 || a.W != a.IW || a.H != a.IH ||
+                gworkspace(w, a))
+                continue;
+            if (a.r1 != a.src || a.r1_stride != c || a.c1 != 1.f) continue;
+            Conv3x3 op{};
+            op.cin = op.cout = c;
+            Tensors t{a.src, nullptr, a.dst};
+            st.bulk = prepare_span_maps(st.maps, op, t, a.H, a.W, nullptr);
+            bulkCount += int(st.bulk);
+        }
+    }
     d.part[3] = d.steps.size();
     if (cudaStreamSynchronize(s) != cudaSuccess) return refuse(why, "CUDA error during setup"), nullptr;
 
@@ -408,6 +491,12 @@ std::unique_ptr<Rife> Rife::create(const OnnxGraph &g, int W, int H, cudaStream_
     for (size_t i = 0; i < d.scales.size(); i++) sc += (i ? "/" : "") + std::to_string(d.scales[i]);
     snprintf(buf, sizeof(buf), "%d blocks, scales %s, %d feature channels%s", nb, sc.c_str(), F, ens ? ", ensemble" : "");
     d.what = buf;
+    if (projection) d.what += ", gather+mma 2";
+    if (trim) d.what += ", final head 8";
+    if (bulkCount) d.what += ", motion TMA " + std::to_string(bulkCount);
+    if (d.frame.packed) d.what += ", RGB packed";
+    if (d.frame.flow_cache) d.what += ", flow scratch";
+    if (direct) d.what += ", final 1:1";
     if (batched) d.what += ", row-phase groups " + std::to_string(batched);
     return r;
 }
@@ -427,11 +516,21 @@ cudaError_t Rife::Impl::enqueue(const void *in11, void *out3, cudaStream_t s, bo
     const size_t plane = (size_t)d.W * d.H;
     RifeFrame fr = d.frame;
     fr.in11 = in11;
+    fr.second = (const uint16_t *)in11 + plane * 3;
+    if (d.reverse) {
+        std::swap(fr.in11, fr.second);
+        std::swap(fr.feat[0], fr.feat[1]);
+    }
     for (size_t i = b; i < e; i++) {
         Step &st = d.steps[i];
         cudaError_t e = cudaSuccess;
         switch (st.kind) {
         case Step::GCONV: {
+            if (st.bulk) {
+                e = motion_bulk(st.maps, st.w->frag, st.w->bias, st.w->cin, st.a.H, st.a.W, st.a.slope, st.variant >= 6,
+                                s);
+                break;
+            }
             if (st.a.nchw) {
                 GConvArgs a = st.a;
                 a.src = (const uint16_t *)in11 + (size_t)st.a.sy * 3 * plane;
@@ -451,6 +550,15 @@ cudaError_t Rife::Impl::enqueue(const void *in11, void *out3, cudaStream_t s, bo
             e = rife_gather(fr, g, s);
             break;
         }
+        case Step::PACK:
+            e = pack_color((const uint16_t *)in11 + size_t(st.a.sy) * 3 * plane, st.a.dst, plane, s);
+            break;
+        case Step::PROJECT: {
+            RifeGather g = st.g;
+            g.t = d.dt;
+            e = rife_project28(fr, g, st.w->frag, st.w->bias, st.a.dst, s);
+            break;
+        }
         case Step::MERGE:
             e = rife_merge(fr, st.mo, st.mr, s);
             break;
@@ -468,13 +576,17 @@ cudaError_t Rife::Impl::enqueue(const void *in11, void *out3, cudaStream_t s, bo
             float ms = 0;
             cudaEventElapsedTime(&ms, ev[i - b], ev[i - b + 1]);
             const Step &st = d.steps[i];
-            std::string k = st.kind == Step::GATHER ? "gather s" + std::to_string(st.g.s)
-                          : st.kind == Step::ROW_PHASES ? "row phases x" + std::to_string(st.phase_plan.batch)
-                          : st.kind == Step::FINAL ? "final"
-                          : st.kind == Step::MERGE ? "merge"
-                          : "conv " + std::to_string(st.w->cin) + "->" + std::to_string(st.w->cout) + " " +
-                                std::to_string(st.a.W) + "x" + std::to_string(st.a.H) + (st.a.stride == 2 ? " s2" : "") +
-                                (st.a.R ? " phase" + std::to_string(st.a.R) : "");
+            std::string k = st.kind == Step::GATHER       ? "gather s" + std::to_string(st.g.s)
+                            : st.kind == Step::ROW_PHASES ? "row phases x" + std::to_string(st.phase_plan.batch)
+                            : st.kind == Step::PROJECT    ? "gather + proj s1"
+                            : st.kind == Step::PACK       ? "pack color"
+                            : st.kind == Step::FINAL      ? "final"
+                            : st.kind == Step::MERGE
+                                ? "merge"
+                                : "conv " + std::to_string(st.w->cin) + "->" + std::to_string(st.w->cout) + " " +
+                                      std::to_string(st.a.W) + "x" + std::to_string(st.a.H) +
+                                      (st.a.stride == 2 ? " s2" : "") +
+                                      (st.a.R ? " phase" + std::to_string(st.a.R) : "");
             agg[k] += ms;
         }
         float tot = 0;
@@ -490,6 +602,9 @@ cudaError_t Rife::Impl::launch(int k, const void *in11, void *out3, cudaStream_t
 {
     Impl &d = *this;
     const size_t b = d.part[k], e = d.part[k + 1];
+    // The two block graphs see opposite image and feature pointers. The encoder
+    // graphs keep addressing physical slots. No device copies on sliding a pair.
+    if (k == 2 && d.reverse) k = 3;
     if (b == e) return cudaSuccess;
     if (!d.graph_ok) return d.enqueue(in11, out3, s, false, b, e);
     if (!d.graph[k] || d.graph_in[k] != in11 || d.graph_out[k] != out3) {
@@ -519,13 +634,14 @@ cudaError_t Rife::Impl::launch(int k, const void *in11, void *out3, cudaStream_t
 
 cudaError_t Rife::run(const void *in11, float t, void *out3, cudaStream_t s) { return run(in11, t, out3, s, true, true); }
 
-cudaError_t Rife::run(const void *in11, float t, void *out3, cudaStream_t s, bool enc0, bool enc1)
+cudaError_t Rife::run(const void *in11, float t, void *out3, cudaStream_t s, bool enc0, bool enc1, bool reverse)
 {
     Impl &d = *this->d;
     static const bool prof = getenv("AJI_NATIVE_PROFILE") != nullptr;
     cudaError_t e = cudaMemcpyAsync(d.dt, &t, sizeof(float), cudaMemcpyHostToDevice, s);
     if (e != cudaSuccess) return e;
-    const bool enc[2] = {enc0, enc1};
+    d.reverse = reverse;
+    const bool enc[2] = {reverse ? enc1 : enc0, reverse ? enc0 : enc1};
     if (prof) {
         for (int k = 0; k < 2; k++)
             if (enc[k] && (e = d.enqueue(in11, out3, s, true, d.part[k], d.part[k + 1])) != cudaSuccess) return e;

@@ -222,6 +222,84 @@ __global__ void __launch_bounds__(128) k_span_bulk(
 #endif
 }
 
+// RIFE NHWC residual convolution. One TMA halo load also supplies the skip.
+// Keep the exact input-channel chunk order selected by gconv.
+template <int C, int WR, int CHUNK, bool SKIP, int WARPS>
+__global__ void __launch_bounds__(32 * WARPS)
+    k_motion(const __grid_constant__ SpanMaps maps, const uint4 *wgt, const half2 *bias, float slope)
+{
+#if __CUDA_ARCH__ == 1200
+    __shared__ __align__(8) uint64_t barrier[1];
+    constexpr int TH = WR * WARPS, K = C / 16, N = C / 8;
+    extern __shared__ __align__(128) unsigned char raw[];
+    half *sm = reinterpret_cast<half *>(raw);
+    const int lane = threadIdx.x % 32, row = (threadIdx.x / 32) * WR;
+    const int x0 = blockIdx.x * 16;
+    const int y0 = blockIdx.y * TH;
+    load_span_tile<(TH + 2) * 18 * 64 * 2>(sm, &maps.item[0], x0 - 1, y0 - 1, &barrier[0]);
+    wait_span_tile(&barrier[0]);
+
+    // The same tap order, K chunks and half accumulators as k_conv3x3.
+    uint32_t out[WR][N][2] = {};
+#pragma unroll
+    for (int chunk = 0; chunk < K; chunk += CHUNK)
+#pragma unroll
+        for (int t = 0; t < 9; ++t) {
+#pragma unroll
+            for (int k = chunk; k < chunk + CHUNK; ++k) {
+                uint4 w[K];
+#pragma unroll
+                for (int j = 0; j < K; ++j) w[j] = __ldg(wgt + ((t * K + k) * K + j) * 32 + lane);
+#pragma unroll
+                for (int i = 0; i < WR; ++i) {
+                    const int px = (row + i + t / 3) * 18 + (lane & 15) + t % 3;
+                    const int v = k * 2 + (lane >> 4);
+                    uint32_t a[4];
+                    ldsm_x4(a, swizzled_span(sm, px, v));
+#pragma unroll
+                    for (int j = 0; j < K; ++j) {
+                        mma16816(out[i][2 * j], a, w[j].x, w[j].y);
+                        mma16816(out[i][2 * j + 1], a, w[j].z, w[j].w);
+                    }
+                }
+            }
+        }
+    const int pair = lane & 3;
+    const half2 one = __float2half2_rn(1.f), zero = __float2half2_rn(0.f);
+    const half2 alpha = __float2half2_rn(slope);
+#pragma unroll
+    for (int i = 0; i < WR; ++i)
+#pragma unroll
+        for (int j = 0; j < K; ++j) {
+            uint32_t skip[4];
+            if constexpr (SKIP)
+                ldsm_x4(skip, swizzled_span(sm, (row + i + 1) * 18 + 1 + (lane & 15), 2 * j + (lane >> 4)));
+#pragma unroll
+            for (int a = 0; a < 4; ++a) {
+                const int n = 2 * j + a / 2, h = a % 2;
+                half2 v = __hadd2(u2h(out[i][n][h]), __ldg(bias + n * 4 + pair));
+                if constexpr (SKIP) v = __hfma2(one, u2h(skip[a]), v);
+                out[i][n][h] = h2u(__hfma2(__hmin2(v, zero), alpha, __hmax2(v, zero)));
+            }
+        }
+    // Retire all shared reads before switching from tensor loads to stores.
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < WR; ++i)
+#pragma unroll
+        for (int n = 0; n < N; n += 2) {
+            half *dst = swizzled_span(sm, (row + i) * 16 + (lane & 15), n + (lane >> 4));
+            const unsigned addr = unsigned(__cvta_generic_to_shared(dst));
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};" ::"r"(addr), "r"(out[i][n][0]),
+                         "r"(out[i][n][1]), "r"(out[i][n + 1][0]), "r"(out[i][n + 1][1])
+                         : "memory");
+        }
+    store_span_tile(sm, &maps.item[1], x0, y0);
+#else
+    __trap();
+#endif
+}
+
 // Resolve once through cudart so standalone tests do not need to link the driver.
 auto span_encoder()
 {
@@ -325,6 +403,25 @@ cudaError_t span_bulk(const SpanMaps &maps, const Conv3x3 &op, int h, int w, cud
     }
     if (op.cin == 64) return run_span_bulk<64, true>(maps, p, op, stream);
     return run_span_bulk<48, true>(maps, p, op, stream);
+}
+
+template <int C, int CHUNK>
+cudaError_t run_motion_bulk(const SpanMaps &maps, const void *frag, const void *bias, int h, int w, float slope,
+                            cudaStream_t s)
+{
+    constexpr int WARPS = 4, rows = 12, bytes = 14 * 18 * 64 * 2;
+    const dim3 grid((w + 15) / 16, (h + rows - 1) / rows);
+    k_motion<C, 12 / WARPS, CHUNK, (C != 16), WARPS><<<grid, WARPS * 32, bytes, s>>>(
+        maps, static_cast<const uint4 *>(frag), static_cast<const half2 *>(bias), slope);
+    return cudaGetLastError();
+}
+
+cudaError_t motion_bulk(const SpanMaps &maps, const void *frag, const void *bias, int c, int h, int w, float slope,
+                        bool split, cudaStream_t s)
+{
+    if (c == 32) return run_motion_bulk<32, 2>(maps, frag, bias, h, w, slope, s);
+    if (split) return run_motion_bulk<64, 2>(maps, frag, bias, h, w, slope, s);
+    return run_motion_bulk<64, 4>(maps, frag, bias, h, w, slope, s);
 }
 
 }  // namespace ajinative
